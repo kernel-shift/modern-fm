@@ -25,7 +25,8 @@ mod watch_win32;
 use batch_rename_ui::BatchRenameState;
 use config::{AppConfig, FavoriteItem};
 use fs_win32::{
-    format_size, list_drives, open_with_default_app, read_dir_fast, DriveInfo, FileEntry,
+    entry_display_name, format_size, known_folders, list_drives, open_with_default_app,
+    read_dir_fast, DriveInfo, FileEntry,
 };
 use gpui::{
     div, img, prelude::*, px, rgb, size, uniform_list, AnyElement, App, Bounds, ClickEvent,
@@ -36,7 +37,7 @@ use gpui::{
 use gpui_platform::application;
 use image_viewer_ui::ImageViewerState;
 use marquee_ui::MarqueeState;
-use preview_ui::PreviewData;
+use preview_ui::{HoverTarget, HoverTipState, PreviewData};
 use recycle_bin_ui::{is_recycle_bin, RecycleBinItem, RECYCLE_BIN_PATH};
 use settings_ui::SettingsModalState;
 use sidebar_ui::TreeRow;
@@ -389,7 +390,11 @@ impl TabState {
             }
 
             let ord = match field {
-                SortField::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                SortField::Name => {
+                    let an = a.display_label.as_deref().unwrap_or(&a.name);
+                    let bn = b.display_label.as_deref().unwrap_or(&b.name);
+                    an.to_lowercase().cmp(&bn.to_lowercase())
+                }
                 SortField::Type => a
                     .ext
                     .cmp(&b.ext)
@@ -479,6 +484,7 @@ pub(crate) struct FileManager {
     pub(crate) quick_links: Vec<(String, String)>,
     pub(crate) this_pc_selected: Option<String>,
     pub(crate) recycle_items: Vec<RecycleBinItem>,
+    pub(crate) recycle_shell_count: Option<i64>,
     pub(crate) recycle_selected: HashSet<usize>,
     pub(crate) recycle_anchor: Option<usize>,
     pub(crate) recycle_loading: bool,
@@ -493,6 +499,10 @@ pub(crate) struct FileManager {
     pub(crate) preview_data: Option<PreviewData>,
     pub(crate) preview_loading: bool,
     pub(crate) _preview_task: Option<Task<()>>,
+    pub(crate) hover_pending_id: Option<String>,
+    pub(crate) hover_tip: Option<HoverTipState>,
+    pub(crate) _hover_task: Option<Task<()>>,
+    pub(crate) last_mouse_pos: (f32, f32),
     pub(crate) tree_expanded: HashSet<String>,
     pub(crate) tree_children: HashMap<String, Vec<(String, String)>>,
     pub(crate) tree_loading: HashSet<String>,
@@ -506,6 +516,7 @@ pub(crate) struct FileManager {
     pub(crate) view_mode: ViewMode,
     pub(crate) details_thumbs: bool,
     pub(crate) thumb_size: u32,
+    pub(crate) font_size: u32,
     pub(crate) theme_selection: ThemeSelection,
     pub(crate) custom_themes: Vec<CustomTheme>,
     pub(crate) start_in_this_pc: bool,
@@ -543,31 +554,7 @@ impl FileManager {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
-        let mut quick_links = Vec::new();
-        if let Ok(home) = std::env::var("USERPROFILE") {
-            let candidates = [
-                (
-                    "Desktop",
-                    vec![format!("{home}\\Desktop"), format!("{home}\\OneDrive\\Desktop")],
-                ),
-                ("Downloads", vec![format!("{home}\\Downloads")]),
-                (
-                    "Documents",
-                    vec![
-                        format!("{home}\\Documents"),
-                        format!("{home}\\OneDrive\\Documents"),
-                    ],
-                ),
-                ("Pictures", vec![format!("{home}\\Pictures")]),
-                ("Music", vec![format!("{home}\\Music")]),
-                ("Videos", vec![format!("{home}\\Videos")]),
-            ];
-            for (label, paths) in candidates {
-                if let Some(found) = paths.into_iter().find(|p| Path::new(p).exists()) {
-                    quick_links.push((label.to_string(), found));
-                }
-            }
-        }
+        let quick_links = known_folders();
 
         let (thumb_pool, thumb_rx) = ThumbPool::start(5);
 
@@ -619,6 +606,7 @@ impl FileManager {
             _ => (ViewMode::Details, false),
         };
         let thumb_size = cfg.thumb_size.clamp(48, 320);
+        let font_size = cfg.font_size.clamp(10, 20);
         let search_scope = if cfg.search_scope.eq_ignore_ascii_case("folder") {
             SearchScope::Folder
         } else {
@@ -690,6 +678,7 @@ impl FileManager {
             quick_links,
             this_pc_selected: None,
             recycle_items: Vec::new(),
+            recycle_shell_count: None,
             recycle_selected: HashSet::new(),
             recycle_anchor: None,
             recycle_loading: false,
@@ -704,6 +693,10 @@ impl FileManager {
             preview_data: None,
             preview_loading: false,
             _preview_task: None,
+            hover_pending_id: None,
+            hover_tip: None,
+            _hover_task: None,
+            last_mouse_pos: (0.0, 0.0),
             tree_expanded: HashSet::new(),
             tree_children: HashMap::new(),
             tree_loading: HashSet::new(),
@@ -717,6 +710,7 @@ impl FileManager {
             view_mode,
             details_thumbs,
             thumb_size,
+            font_size,
             theme_selection: cfg.theme,
             custom_themes: cfg.custom_themes,
             start_in_this_pc: cfg.start_in_this_pc,
@@ -783,6 +777,7 @@ impl FileManager {
                 (ViewMode::Tiles, _) => "tiles".to_string(),
             },
             thumb_size: self.thumb_size,
+            font_size: self.font_size,
             show_hidden: self.show_hidden,
             show_system_files: self.show_system_files,
             checkbox_mode: self.checkbox_mode,
@@ -838,6 +833,7 @@ impl FileManager {
                 self.view_mode = vm;
                 self.details_thumbs = dt;
                 self.thumb_size = cfg.thumb_size.clamp(48, 320);
+                self.font_size = cfg.font_size.clamp(10, 20);
                 self.show_hidden = cfg.show_hidden;
                 self.show_system_files = cfg.show_system_files;
                 self.checkbox_mode = cfg.checkbox_mode;
@@ -888,6 +884,7 @@ impl FileManager {
         self.view_mode = ViewMode::Details;
         self.details_thumbs = false;
         self.thumb_size = def.thumb_size;
+        self.font_size = def.font_size;
         self.show_hidden = def.show_hidden;
         self.show_system_files = def.show_system_files;
         self.checkbox_mode = def.checkbox_mode;
@@ -906,6 +903,7 @@ impl FileManager {
         self.type_ahead_until = None;
         self.marquee = None;
         self.tab_context_menu = None;
+        self.clear_hover_tip();
         self.show_favorites_bar = def.show_favorites_bar;
         self.show_preview_pane = def.show_preview_pane;
         self.preview_target_path = None;
@@ -939,6 +937,7 @@ impl FileManager {
             self.details_thumbs = details_thumbs;
             self.marquee = None;
             self.pending_item_drag = None;
+            self.clear_hover_tip();
             self.reset_pending_thumbs();
             self.save_config();
             cx.notify();
@@ -974,6 +973,7 @@ impl FileManager {
             return;
         }
         self.marquee = None;
+        self.clear_hover_tip();
         self.pending_item_drag = Some(PendingItemDrag {
             pane_idx,
             item_idx,
@@ -1030,6 +1030,7 @@ impl FileManager {
         let count = paths.len();
         self.dnd_active = true;
         self.marquee = None;
+        self.clear_hover_tip();
         self.context_menu = None;
         self.tab_context_menu = None;
         self.status_notice = Some(if count == 1 {
@@ -1077,11 +1078,15 @@ impl FileManager {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.last_mouse_pos = (f32::from(event.position.x), f32::from(event.position.y));
         if self.active_drag.is_some() {
+            self.clear_hover_tip();
             self.handle_divider_drag(event, window, cx);
         } else if self.pending_item_drag.is_some() {
+            self.clear_hover_tip();
             self.check_item_drag_move(event, cx);
         } else if self.marquee.is_some() {
+            self.clear_hover_tip();
             self.update_marquee(event, cx);
         }
     }
@@ -1225,6 +1230,7 @@ impl FileManager {
         self.switch_active_pane(pane_idx, cx);
         self.context_menu = None;
         self.tab_context_menu = None;
+        self.clear_hover_tip();
         self.prompt = None;
         self.pending_perm_delete = None;
         self.batch_rename = None;
@@ -1468,7 +1474,12 @@ impl FileManager {
                         tab.display_entries = tab
                             .entries
                             .iter()
-                            .filter(|e| e.name.to_lowercase().contains(&q_low))
+                            .filter(|e| {
+                                e.name.to_lowercase().contains(&q_low)
+                                    || e.display_label
+                                        .as_deref()
+                                        .is_some_and(|l| l.to_lowercase().contains(&q_low))
+                            })
                             .cloned()
                             .collect();
                     } else {
@@ -1513,6 +1524,7 @@ impl FileManager {
     pub(crate) fn toggle_dual_pane(&mut self, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.tab_context_menu = None;
+        self.clear_hover_tip();
         self.address_edit = None;
         self.marquee = None;
         self.pending_item_drag = None;
@@ -1537,6 +1549,7 @@ impl FileManager {
     pub(crate) fn toggle_split_orientation(&mut self, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.tab_context_menu = None;
+        self.clear_hover_tip();
         self.address_edit = None;
         self.marquee = None;
         self.pending_item_drag = None;
@@ -1579,6 +1592,7 @@ impl FileManager {
         }
         self.context_menu = None;
         self.tab_context_menu = None;
+        self.clear_hover_tip();
         self.address_edit = None;
         self.marquee = None;
         self.pending_item_drag = None;
@@ -1731,7 +1745,12 @@ impl FileManager {
             tab.display_entries = tab
                 .entries
                 .iter()
-                .filter(|e| e.name.to_lowercase().contains(&query))
+                .filter(|e| {
+                    e.name.to_lowercase().contains(&query)
+                        || e.display_label
+                            .as_deref()
+                            .is_some_and(|l| l.to_lowercase().contains(&query))
+                })
                 .cloned()
                 .collect();
         } else {
@@ -1746,6 +1765,7 @@ impl FileManager {
         self.search_focused = false;
         self.search_loading = false;
         self.search_task = None;
+        self.clear_hover_tip();
         self.reset_pending_thumbs();
         self.rebuild_local_display(self.active_pane);
         cx.notify();
@@ -1810,6 +1830,7 @@ impl FileManager {
                                 };
                                 FileEntry {
                                     name: h.name,
+                                    display_label: None,
                                     parent_override: Some(normalize_path(&h.path)),
                                     ext,
                                     size: h.size.unwrap_or(0),
@@ -1822,6 +1843,7 @@ impl FileManager {
                             })
                             .collect();
 
+                        fm.clear_hover_tip();
                         fm.reset_pending_thumbs();
                         let tab = fm.panes[pane_idx].active_mut();
                         tab.display_entries = entries;
@@ -1840,7 +1862,12 @@ impl FileManager {
                         tab.display_entries = tab
                             .entries
                             .iter()
-                            .filter(|e| e.name.to_lowercase().contains(&q_low))
+                            .filter(|e| {
+                                e.name.to_lowercase().contains(&q_low)
+                                    || e.display_label
+                                        .as_deref()
+                                        .is_some_and(|l| l.to_lowercase().contains(&q_low))
+                            })
                             .cloned()
                             .collect();
                         tab.clear_selection();
@@ -2036,6 +2063,7 @@ impl FileManager {
         let normalized = normalize_path(&path);
         self.context_menu = None;
         self.tab_context_menu = None;
+        self.clear_hover_tip();
         self.address_edit = None;
         self.pending_perm_delete = None;
         self.type_ahead_buf.clear();
@@ -2175,6 +2203,7 @@ impl FileManager {
     }
 
     pub(crate) fn open_selected(&mut self, cx: &mut Context<Self>) {
+        self.clear_hover_tip();
         if is_this_pc(&self.active_tab().current_path) {
             if let Some(p) = self.this_pc_selected.clone() {
                 self.navigate(p, true, cx);
@@ -2231,6 +2260,7 @@ impl FileManager {
         self.marquee = None;
         self.pending_item_drag = None;
         self.tab_context_menu = None;
+        self.clear_hover_tip();
         self.reset_pending_thumbs();
         self.start_pane_watcher(pane_idx, new_path.clone(), cx);
         self.start_folder_sizes(pane_idx, new_tid, new_path, cx);
@@ -2472,6 +2502,7 @@ impl FileManager {
         self.prompt = None;
         self.context_menu = None;
         self.tab_context_menu = None;
+        self.clear_hover_tip();
         self.pending_perm_delete = Some((paths, label));
         cx.notify();
     }
@@ -2513,6 +2544,7 @@ impl FileManager {
         if let Some((path, entry)) = self.primary_selected_entry() {
             self.context_menu = None;
             self.tab_context_menu = None;
+            self.clear_hover_tip();
             self.address_edit = None;
             self.pending_perm_delete = None;
             self.batch_rename = None;
@@ -2534,6 +2566,7 @@ impl FileManager {
         }
         self.context_menu = None;
         self.tab_context_menu = None;
+        self.clear_hover_tip();
         self.address_edit = None;
         self.pending_perm_delete = None;
         self.batch_rename = None;
@@ -2708,8 +2741,8 @@ impl FileManager {
                 };
                 (0..len).find_map(|offset| {
                     let idx = (start + offset) % len;
-                    tab.display_entries[idx]
-                        .name
+                    let entry = &tab.display_entries[idx];
+                    entry_display_name(entry)
                         .to_lowercase()
                         .starts_with(&query)
                         .then_some(idx)
@@ -2754,6 +2787,7 @@ impl FileManager {
         let mods = event.keystroke.modifiers;
 
         if self.image_viewer.is_some() {
+            self.clear_hover_tip();
             self.handle_image_viewer_key_down(event, cx);
             return;
         }
@@ -2761,6 +2795,7 @@ impl FileManager {
         if mods.control && !mods.alt && key == "," {
             self.address_edit = None;
             self.batch_rename = None;
+            self.clear_hover_tip();
             if self.settings_modal.is_some() {
                 self.save_config();
                 self.settings_modal = None;
@@ -2947,6 +2982,7 @@ impl FileManager {
         if mods.control && !mods.alt && key.eq_ignore_ascii_case("f") {
             self.context_menu = None;
             self.tab_context_menu = None;
+            self.clear_hover_tip();
             self.address_edit = None;
             self.prompt = None;
             self.search_focused = true;
@@ -4402,6 +4438,8 @@ impl FileManager {
         let checkbox_mode = self.checkbox_mode;
         let row_stripes = self.row_stripes;
         let grid_lines = self.grid_lines;
+        let fs_val = self.font_size as f32;
+        let fs_sm = (fs_val - 1.0).max(10.0);
         let global_search_active = self.is_pane_global_search(pane_idx);
         let editing_addr = self
             .address_edit
@@ -4457,12 +4495,17 @@ impl FileManager {
         let view_mode = self.view_mode;
         let details_thumbs = self.details_thumbs;
         let thumb_size = self.thumb_size;
-        let (grid_cols, tile_w, box_h, grid_row_h) = grid_row_layout(thumb_size, pane_width);
+        let (grid_cols, tile_w, box_h, _) = grid_row_layout(thumb_size, pane_width);
+        let label_line_h = (fs_val + 3.0).round().max(15.0);
+        let label_h = (label_line_h * 2.0 + 2.0).round().max(32.0);
+        let grid_row_h = box_h + label_h + 42.0;
         let box_w = (tile_w - 14.0).max(48.0);
         let thumb_req = thumb_bucket(thumb_size);
         let grid_rows = count.div_ceil(grid_cols);
 
-        let (tiles_cols, tiles_w, tiles_row_h) = tiles_row_layout(pane_width);
+        let (tiles_cols, tiles_w, _) = tiles_row_layout(pane_width);
+        let tiles_card_h = (fs_val * 3.0 + 28.0).round().max(64.0);
+        let tiles_row_h = tiles_card_h + 10.0;
         let tiles_rows = count.div_ceil(tiles_cols);
 
         match view_mode {
@@ -5019,7 +5062,11 @@ impl FileManager {
             self.render_recycle_bin_view(pane_idx, th, pane_width, cx)
                 .into_any_element()
         } else if view_mode == ViewMode::Details {
-            let row_h = if details_thumbs { 62.0 } else { 30.0 };
+            let row_h = if details_thumbs {
+                62.0
+            } else {
+                (fs_val + 18.0).round().max(30.0)
+            };
             let row_thumb_req = if details_thumbs { 128 } else { 32 };
             let icon_only = !details_thumbs;
             let stripe_bg =
@@ -5027,7 +5074,7 @@ impl FileManager {
 
             uniform_list(
                 SharedString::from(format!(
-                    "details-{pane_idx}-{active_tab_id}-{details_thumbs}-{checkbox_mode}-{row_stripes}-{grid_lines}"
+                    "details-{pane_idx}-{active_tab_id}-{details_thumbs}-{checkbox_mode}-{row_stripes}-{grid_lines}-{fs_val}"
                 )),
                 count,
                 cx.processor(move |this, range: Range<usize>, _window, cx| {
@@ -5037,6 +5084,7 @@ impl FileManager {
                     for ix in range {
                         let (
                             name,
+                            shown_name,
                             parent_override,
                             ext,
                             size,
@@ -5050,6 +5098,7 @@ impl FileManager {
                             let item = &tab.display_entries[ix];
                             (
                                 item.name.clone(),
+                                entry_display_name(item),
                                 item.parent_override.clone(),
                                 item.ext.clone(),
                                 item.size,
@@ -5208,6 +5257,17 @@ impl FileManager {
 
                         let open_path = full_path.clone();
                         let shell_path_r = full_path.clone();
+                        let hover_id = format!("det-{pane_idx}-{ix}");
+                        let hover_target = HoverTarget::Entry {
+                            path: full_path,
+                            display_title: shown_name.clone(),
+                            is_dir,
+                            ext,
+                            size,
+                            size_known,
+                            modified_label: modified_label.clone(),
+                            parent_override,
+                        };
                         items.push(
                             div()
                                 .id(("row", pane_idx * 1_000_000 + ix))
@@ -5223,6 +5283,19 @@ impl FileManager {
                                 .when(is_hidden, |el| el.opacity(0.48))
                                 .when(grid_lines, |el| el.border_b_1().border_color(th.border))
                                 .hover(move |s| s.bg(hover_bg))
+                                .on_hover(cx.listener(
+                                    move |this, hovered: &bool, _window, cx| {
+                                        if *hovered {
+                                            this.begin_hover_tip(
+                                                hover_id.clone(),
+                                                hover_target.clone(),
+                                                cx,
+                                            );
+                                        } else {
+                                            this.end_hover_tip(&hover_id, cx);
+                                        }
+                                    },
+                                ))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(
@@ -5242,6 +5315,7 @@ impl FileManager {
                                             cx.stop_propagation();
                                             window.focus(&this.focus_handle, cx);
                                             this.switch_active_pane(pane_idx, cx);
+                                            this.clear_hover_tip();
                                             this.tab_context_menu = None;
                                             this.address_edit = None;
                                             this.search_focused = false;
@@ -5278,6 +5352,7 @@ impl FileManager {
                                             return;
                                         }
                                         this.marquee = None;
+                                        this.clear_hover_tip();
                                         window.focus(&this.focus_handle, cx);
                                         this.context_menu = None;
                                         this.tab_context_menu = None;
@@ -5370,8 +5445,9 @@ impl FileManager {
                                                 .overflow_hidden()
                                                 .whitespace_nowrap()
                                                 .text_ellipsis()
+                                                .text_size(px(fs_val))
                                                 .text_color(text_fg)
-                                                .child(name),
+                                                .child(shown_name),
                                         ),
                                 )
                                 .child(
@@ -5384,7 +5460,7 @@ impl FileManager {
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_ellipsis()
-                                        .text_xs()
+                                        .text_size(px(fs_sm))
                                         .text_color(th.text_muted)
                                         .when(grid_lines, |el| {
                                             el.border_r_1().border_color(th.border)
@@ -5401,7 +5477,7 @@ impl FileManager {
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_ellipsis()
-                                        .text_xs()
+                                        .text_size(px(fs_sm))
                                         .text_color(th.text_muted)
                                         .when(grid_lines, |el| {
                                             el.border_r_1().border_color(th.border)
@@ -5415,7 +5491,7 @@ impl FileManager {
                                         .flex()
                                         .justify_end()
                                         .whitespace_nowrap()
-                                        .text_xs()
+                                        .text_size(px(fs_sm))
                                         .text_color(th.text_muted)
                                         .child(size_text),
                                 ),
@@ -5430,7 +5506,7 @@ impl FileManager {
         } else if view_mode == ViewMode::Tiles {
             uniform_list(
                 SharedString::from(format!(
-                    "tiles-{pane_idx}-{active_tab_id}-{tiles_cols}-{checkbox_mode}"
+                    "tiles-{pane_idx}-{active_tab_id}-{tiles_cols}-{checkbox_mode}-{fs_val}"
                 )),
                 tiles_rows,
                 cx.processor(move |this, range: Range<usize>, _window, cx| {
@@ -5454,6 +5530,7 @@ impl FileManager {
                         for ix in start..end {
                             let (
                                 name,
+                                shown_name,
                                 parent_override,
                                 ext,
                                 size,
@@ -5467,6 +5544,7 @@ impl FileManager {
                                 let item = &tab.display_entries[ix];
                                 (
                                     item.name.clone(),
+                                    entry_display_name(item),
                                     item.parent_override.clone(),
                                     item.ext.clone(),
                                     item.size,
@@ -5583,11 +5661,22 @@ impl FileManager {
 
                             let open_path = full_path.clone();
                             let shell_path_r = full_path.clone();
+                            let hover_id = format!("tcard-{pane_idx}-{ix}");
+                            let hover_target = HoverTarget::Entry {
+                                path: full_path,
+                                display_title: shown_name.clone(),
+                                is_dir,
+                                ext,
+                                size,
+                                size_known,
+                                modified_label,
+                                parent_override,
+                            };
                             row_el = row_el.child(
                                 div()
                                     .id(("tilecard", pane_idx * 1_000_000 + ix))
                                     .w(px(tiles_w))
-                                    .h(px(64.0))
+                                    .h(px(tiles_card_h))
                                     .flex_shrink_0()
                                     .px(px(9.0))
                                     .rounded(px(7.0))
@@ -5606,6 +5695,19 @@ impl FileManager {
                                     .items_center()
                                     .gap(px(9.0))
                                     .overflow_hidden()
+                                    .on_hover(cx.listener(
+                                        move |this, hovered: &bool, _window, cx| {
+                                            if *hovered {
+                                                this.begin_hover_tip(
+                                                    hover_id.clone(),
+                                                    hover_target.clone(),
+                                                    cx,
+                                                );
+                                            } else {
+                                                this.end_hover_tip(&hover_id, cx);
+                                            }
+                                        },
+                                    ))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(
@@ -5625,6 +5727,7 @@ impl FileManager {
                                                 cx.stop_propagation();
                                                 window.focus(&this.focus_handle, cx);
                                                 this.switch_active_pane(pane_idx, cx);
+                                                this.clear_hover_tip();
                                                 this.tab_context_menu = None;
                                                 this.address_edit = None;
                                                 this.search_focused = false;
@@ -5663,6 +5766,7 @@ impl FileManager {
                                                 return;
                                             }
                                             this.marquee = None;
+                                            this.clear_hover_tip();
                                             window.focus(&this.focus_handle, cx);
                                             this.context_menu = None;
                                             this.tab_context_menu = None;
@@ -5758,20 +5862,20 @@ impl FileManager {
                                                     .overflow_hidden()
                                                     .whitespace_nowrap()
                                                     .text_ellipsis()
-                                                    .text_xs()
+                                                    .text_size(px(fs_val))
                                                     .text_color(if is_hidden {
                                                         th.text_muted
                                                     } else {
                                                         th.text
                                                     })
-                                                    .child(name),
+                                                    .child(shown_name),
                                             )
                                             .child(
                                                 div()
                                                     .overflow_hidden()
                                                     .whitespace_nowrap()
                                                     .text_ellipsis()
-                                                    .text_xs()
+                                                    .text_size(px(fs_sm))
                                                     .text_color(th.text_muted)
                                                     .child(type_line),
                                             )
@@ -5780,7 +5884,7 @@ impl FileManager {
                                                     .overflow_hidden()
                                                     .whitespace_nowrap()
                                                     .text_ellipsis()
-                                                    .text_xs()
+                                                    .text_size(px(fs_sm))
                                                     .text_color(if is_dir && size_known {
                                                         th.file_badge_fg
                                                     } else {
@@ -5802,7 +5906,7 @@ impl FileManager {
         } else {
             uniform_list(
                 SharedString::from(format!(
-                    "grid-{pane_idx}-{active_tab_id}-{grid_cols}-{thumb_size}-{checkbox_mode}"
+                    "grid-{pane_idx}-{active_tab_id}-{grid_cols}-{thumb_size}-{checkbox_mode}-{fs_val}"
                 )),
                 grid_rows,
                 cx.processor(move |this, range: Range<usize>, _window, cx| {
@@ -5826,24 +5930,28 @@ impl FileManager {
                         for ix in start..end {
                             let (
                                 name,
+                                shown_name,
                                 parent_override,
                                 ext,
                                 size,
                                 size_known,
                                 is_dir,
                                 is_hidden,
+                                modified_label,
                                 is_selected,
                             ) = {
                                 let tab = this.panes[pane_idx].active();
                                 let item = &tab.display_entries[ix];
                                 (
                                     item.name.clone(),
+                                    entry_display_name(item),
                                     item.parent_override.clone(),
                                     item.ext.clone(),
                                     item.size,
                                     item.size_known,
                                     item.is_dir,
                                     item.is_hidden,
+                                    item.modified_label.clone(),
                                     tab.is_selected(ix),
                                 )
                             };
@@ -5945,6 +6053,18 @@ impl FileManager {
 
                             let open_path = full_path.clone();
                             let shell_path_r = full_path.clone();
+                            let wrapped_label = wrap_filename(&shown_name);
+                            let hover_id = format!("grid-{pane_idx}-{ix}");
+                            let hover_target = HoverTarget::Entry {
+                                path: full_path,
+                                display_title: shown_name,
+                                is_dir,
+                                ext,
+                                size,
+                                size_known,
+                                modified_label,
+                                parent_override,
+                            };
                             row_el = row_el.child(
                                 div()
                                     .id(("tile", pane_idx * 1_000_000 + ix))
@@ -5963,6 +6083,19 @@ impl FileManager {
                                     .flex_col()
                                     .items_center()
                                     .gap(px(5.0))
+                                    .on_hover(cx.listener(
+                                        move |this, hovered: &bool, _window, cx| {
+                                            if *hovered {
+                                                this.begin_hover_tip(
+                                                    hover_id.clone(),
+                                                    hover_target.clone(),
+                                                    cx,
+                                                );
+                                            } else {
+                                                this.end_hover_tip(&hover_id, cx);
+                                            }
+                                        },
+                                    ))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(
@@ -5982,6 +6115,7 @@ impl FileManager {
                                                 cx.stop_propagation();
                                                 window.focus(&this.focus_handle, cx);
                                                 this.switch_active_pane(pane_idx, cx);
+                                                this.clear_hover_tip();
                                                 this.tab_context_menu = None;
                                                 this.address_edit = None;
                                                 this.search_focused = false;
@@ -6020,6 +6154,7 @@ impl FileManager {
                                                 return;
                                             }
                                             this.marquee = None;
+                                            this.clear_hover_tip();
                                             window.focus(&this.focus_handle, cx);
                                             this.context_menu = None;
                                             this.tab_context_menu = None;
@@ -6115,17 +6250,17 @@ impl FileManager {
                                     .child(
                                         div()
                                             .w_full()
-                                            .h(px(32.0))
+                                            .h(px(label_h))
                                             .overflow_hidden()
                                             .text_center()
-                                            .line_height(px(15.0))
-                                            .text_xs()
+                                            .line_height(px(label_line_h))
+                                            .text_size(px(fs_val))
                                             .text_color(th.text)
-                                            .child(wrap_filename(&name)),
+                                            .child(wrapped_label),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(px(fs_sm))
                                             .text_color(if is_dir && size_known {
                                                 th.file_badge_fg
                                             } else {
@@ -6206,6 +6341,7 @@ impl FileManager {
                                 cx.stop_propagation();
                                 window.focus(&this.focus_handle, cx);
                                 this.switch_active_pane(pane_idx, cx);
+                                this.clear_hover_tip();
                                 this.context_menu = None;
                                 this.tab_context_menu = Some(TabContextMenuState {
                                     pane_idx,
@@ -6228,6 +6364,7 @@ impl FileManager {
                             window.focus(&this.focus_handle, cx);
                             this.context_menu = None;
                             this.tab_context_menu = None;
+                            this.clear_hover_tip();
                             this.address_edit = None;
                             this.switch_active_pane(pane_idx, cx);
                             if this.panes[pane_idx].active_tab != i {
@@ -6428,6 +6565,7 @@ impl FileManager {
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus_handle, cx);
                     this.pending_item_drag = None;
+                    this.clear_hover_tip();
                     this.begin_marquee(pane_idx, event);
                 }),
             )
@@ -6438,6 +6576,7 @@ impl FileManager {
                     return;
                 }
                 this.marquee = None;
+                this.clear_hover_tip();
                 window.focus(&this.focus_handle, cx);
                 this.context_menu = None;
                 this.tab_context_menu = None;
@@ -6456,6 +6595,7 @@ impl FileManager {
                     cx.stop_propagation();
                     window.focus(&this.focus_handle, cx);
                     this.switch_active_pane(pane_idx, cx);
+                    this.clear_hover_tip();
                     this.tab_context_menu = None;
                     this.address_edit = None;
                     this.search_focused = false;
@@ -6778,10 +6918,11 @@ impl Render for FileManager {
             } else {
                 "Folder".to_string()
             };
+            let shown = entry_display_name(&e);
             if let Some(p) = &e.parent_override {
-                format!("{p}\\{} ({sz})", e.name)
+                format!("{p}\\{shown} ({sz})")
             } else {
-                format!("{} ({sz})", e.name)
+                format!("{shown} ({sz})")
             }
         } else {
             String::new()
@@ -6815,11 +6956,18 @@ impl Render for FileManager {
         let settings_modal = self.settings_modal.clone();
         let batch_rename = self.batch_rename.clone();
         let image_viewer = self.image_viewer.clone();
+        let hover_tip = self.hover_tip.clone();
         let addr_dropdown = self
             .address_edit
             .as_ref()
             .filter(|e| !e.suggestions.is_empty())
             .cloned();
+        let show_hover_tip = context_menu.is_none()
+            && tab_context_menu.is_none()
+            && settings_modal.is_none()
+            && batch_rename.is_none()
+            && image_viewer.is_none()
+            && self.address_edit.is_none();
 
         let search_query = self.search_query.clone();
         let search_focused = self.search_focused;
@@ -6943,6 +7091,7 @@ impl Render for FileManager {
                 window.focus(&this.focus_handle, cx);
                 this.context_menu = None;
                 this.tab_context_menu = None;
+                this.clear_hover_tip();
                 this.address_edit = None;
                 this.prompt = None;
                 this.search_focused = true;
@@ -7680,6 +7829,7 @@ impl Render for FileManager {
                     .hover(move |s| s.bg(th.row_hover))
                     .on_click(cx.listener(|this, _, window, cx| {
                         window.focus(&this.focus_handle, cx);
+                        this.clear_hover_tip();
                         this.address_edit = None;
                         this.batch_rename = None;
                         this.tab_context_menu = None;
@@ -8312,6 +8462,12 @@ impl Render for FileManager {
                             )
                     })),
             );
+        }
+
+        if show_hover_tip {
+            if let Some(tip) = hover_tip {
+                root = root.child(self.render_hover_tip(&tip, th, window));
+            }
         }
 
         if let Some(menu) = context_menu {

@@ -2,18 +2,26 @@ use gpui::{Image, ImageFormat};
 use std::collections::VecDeque;
 use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
-    BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDIBits, GetObjectW,
+    SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP,
 };
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::UI::Controls::IImageList;
 use windows::Win32::UI::Shell::{
-    IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    IShellItemImageFactory, SHCreateItemFromParsingName, SHGetFileInfoW, SHGetImageList,
+    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES,
+    SHIL_EXTRALARGE, SHIL_JUMBO, SHIL_LARGE, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
     SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, DrawIconEx, GetIconInfo, DI_NORMAL, HICON, ICONINFO,
 };
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -141,6 +149,41 @@ fn has_opaque_black_corners(w: u32, h: u32, rgba: &[u8]) -> bool {
     })
 }
 
+fn has_visible_pixel(rgba: &[u8]) -> bool {
+    rgba.chunks_exact(4).any(|px| px[3] > 8)
+}
+
+fn is_shortcut_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("url"))
+}
+
+fn is_jumbo_padded_top_left(w: u32, h: u32, rgba: &[u8]) -> bool {
+    if w < 128 || h < 128 {
+        return false;
+    }
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut any = false;
+    for y in 0..h {
+        let row = (y * w * 4) as usize;
+        for x in 0..w {
+            if rgba[row + (x as usize) * 4 + 3] > 8 {
+                any = true;
+                if x > max_x {
+                    max_x = x;
+                }
+                if y > max_y {
+                    max_y = y;
+                }
+            }
+        }
+    }
+    any && max_x < w / 2 && max_y < h / 2
+}
+
 unsafe fn create_shell_factory(path: &str) -> Option<IShellItemImageFactory> {
     let candidates: &[&str] = match path {
         "This PC" => &[
@@ -170,44 +213,252 @@ unsafe fn create_shell_factory(path: &str) -> Option<IShellItemImageFactory> {
 
 fn extract_shell_thumbnail(path: &str, size: u32, icon_only: bool) -> Option<Vec<u8>> {
     let is_virtual = path == "This PC" || path == "Recycle Bin";
-    let is_dir = !is_virtual && std::path::Path::new(path).is_dir();
+    let is_shortcut = !is_virtual && is_shortcut_path(path);
+    let is_dir = !is_virtual && !is_shortcut && Path::new(path).is_dir();
     let req = SIZE {
         cx: size as i32,
         cy: size as i32,
     };
 
     unsafe {
-        let factory = create_shell_factory(path)?;
+        if let Some(factory) = create_shell_factory(path) {
+            // 1. In Grid/Tiles mode, try a real cached thumbnail first (skip shortcuts).
+            if !icon_only && !is_virtual && !is_shortcut {
+                if let Ok(hbmp) = factory.GetImage(
+                    req,
+                    SIIGBF_THUMBNAILONLY | SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK,
+                ) {
+                    let parsed = hbitmap_to_rgba(hbmp);
+                    let _ = DeleteObject(hbmp.into());
 
-        // 1. In Grid mode, try a real cached thumbnail first
-        if !icon_only && !is_virtual {
-            if let Ok(hbmp) = factory.GetImage(
-                req,
-                SIIGBF_THUMBNAILONLY | SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK,
-            ) {
-                let parsed = hbitmap_to_rgba(hbmp);
-                let _ = DeleteObject(hbmp.into());
+                    if let Some((w, h, pixels, has_alpha)) = parsed {
+                        let bad_folder_box =
+                            is_dir && (!has_alpha || has_opaque_black_corners(w, h, &pixels));
+                        if !bad_folder_box && has_visible_pixel(&pixels) {
+                            return encode_rgba_png(w, h, &pixels);
+                        }
+                    }
+                }
+            }
 
-                if let Some((w, h, pixels, has_alpha)) = parsed {
-                    let bad_folder_box =
-                        is_dir && (!has_alpha || has_opaque_black_corners(w, h, &pixels));
-                    if !bad_folder_box {
-                        return encode_rgba_png(w, h, &pixels);
+            // 2. Shell icon extraction with multiple flag fallbacks.
+            let icon_flags = [
+                SIIGBF_ICONONLY | SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK,
+                SIIGBF_ICONONLY,
+                SIIGBF_RESIZETOFIT,
+            ];
+            for flags in icon_flags {
+                if let Ok(hbmp) = factory.GetImage(req, flags) {
+                    let parsed = hbitmap_to_rgba(hbmp);
+                    let _ = DeleteObject(hbmp.into());
+
+                    if let Some((w, h, pixels, _)) = parsed {
+                        if has_visible_pixel(&pixels) && !is_jumbo_padded_top_left(w, h, &pixels) {
+                            return encode_rgba_png(w, h, &pixels);
+                        }
                     }
                 }
             }
         }
 
-        // 2. Fallback (or Sidebar / List / Virtual icon): full-color Windows Shell icon
-        let hbmp: HBITMAP = factory
-            .GetImage(req, SIIGBF_ICONONLY | SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK)
-            .ok()?;
-        let parsed = hbitmap_to_rgba(hbmp);
-        let _ = DeleteObject(hbmp.into());
-
-        let (w, h, pixels, _) = parsed?;
-        encode_rgba_png(w, h, &pixels)
+        // 3. Rock-solid fallback for .lnk / .url / UWP / tricky paths via SHGetFileInfoW + ImageList.
+        if !is_virtual {
+            if let Some((w, h, pixels)) = extract_shgetfileinfo_icon(path, size) {
+                return encode_rgba_png(w, h, &pixels);
+            }
+        }
     }
+
+    None
+}
+
+unsafe fn extract_shgetfileinfo_icon(path: &str, size: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let wide: Vec<u16> = OsStr::new(path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // Try system image list (256px / 48px / 32px) from the real file first (preserves .lnk target icons).
+    let mut sfi = SHFILEINFOW::default();
+    let res = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut sfi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_SYSICONINDEX,
+        )
+    };
+    if res != 0 && sfi.iIcon >= 0 {
+        let lists: &[i32] = if size >= 96 {
+            &[SHIL_JUMBO as i32, SHIL_EXTRALARGE as i32, SHIL_LARGE as i32]
+        } else if size >= 40 {
+            &[SHIL_EXTRALARGE as i32, SHIL_LARGE as i32]
+        } else {
+            &[SHIL_LARGE as i32]
+        };
+
+        for &shil in lists {
+            let Ok(ilist): Result<IImageList, _> = (unsafe { SHGetImageList(shil) }) else {
+                continue;
+            };
+            // 1 = ILD_TRANSPARENT
+            let Ok(hicon) = (unsafe { ilist.GetIcon(sfi.iIcon, 1) }) else {
+                continue;
+            };
+            if hicon.is_invalid() {
+                continue;
+            }
+            let target_sz = match shil {
+                x if x == SHIL_JUMBO as i32 => 256,
+                x if x == SHIL_EXTRALARGE as i32 => 48,
+                _ => 32,
+            };
+            let parsed = unsafe { hicon_to_rgba(hicon, target_sz) };
+            let _ = unsafe { DestroyIcon(hicon) };
+
+            if let Some((w, h, pixels)) = parsed {
+                if has_visible_pixel(&pixels)
+                    && !(shil == SHIL_JUMBO as i32 && is_jumbo_padded_top_left(w, h, &pixels))
+                {
+                    return Some((w, h, pixels));
+                }
+            }
+        }
+    }
+
+    // Direct SHGFI_ICON | SHGFI_LARGEICON (first real path, then generic extension fallback).
+    for use_attrs in [false, true] {
+        let mut sfi_icon = SHFILEINFOW::default();
+        let (attrs, flags) = if use_attrs {
+            (
+                FILE_ATTRIBUTE_NORMAL,
+                SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
+            )
+        } else {
+            (FILE_FLAGS_AND_ATTRIBUTES(0), SHGFI_ICON | SHGFI_LARGEICON)
+        };
+        let ok = unsafe {
+            SHGetFileInfoW(
+                PCWSTR(wide.as_ptr()),
+                attrs,
+                Some(&mut sfi_icon),
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                flags,
+            )
+        };
+        if ok != 0 && !sfi_icon.hIcon.is_invalid() {
+            let parsed = unsafe { hicon_to_rgba(sfi_icon.hIcon, 32) };
+            let _ = unsafe { DestroyIcon(sfi_icon.hIcon) };
+            if let Some((w, h, pixels)) = parsed {
+                if has_visible_pixel(&pixels) {
+                    return Some((w, h, pixels));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+unsafe fn render_icon_on_bg(hicon: HICON, w: u32, h: u32, fill_byte: u8) -> Option<Vec<u8>> {
+    let hdc = unsafe { CreateCompatibleDC(None) };
+    if hdc.is_invalid() {
+        return None;
+    }
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    let Ok(hbmp) =
+        (unsafe { CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) })
+    else {
+        let _ = unsafe { DeleteDC(hdc) };
+        return None;
+    };
+    if bits.is_null() {
+        let _ = unsafe { DeleteObject(hbmp.into()) };
+        let _ = unsafe { DeleteDC(hdc) };
+        return None;
+    }
+
+    let byte_len = (w * h * 4) as usize;
+    unsafe {
+        std::ptr::write_bytes(bits as *mut u8, fill_byte, byte_len);
+        let prev = SelectObject(hdc, hbmp.into());
+        let _ = DrawIconEx(hdc, 0, 0, hicon, w as i32, h as i32, 0, None, DI_NORMAL);
+        SelectObject(hdc, prev);
+    }
+
+    let mut out = vec![0u8; byte_len];
+    unsafe {
+        std::ptr::copy_nonoverlapping(bits as *const u8, out.as_mut_ptr(), byte_len);
+        let _ = DeleteObject(hbmp.into());
+        let _ = DeleteDC(hdc);
+    }
+    Some(out)
+}
+
+unsafe fn hicon_to_rgba(hicon: HICON, fallback_size: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let mut info = ICONINFO::default();
+    let mut target_w = fallback_size.max(16);
+    let mut target_h = fallback_size.max(16);
+
+    if unsafe { GetIconInfo(hicon, &mut info) }.is_ok() {
+        let color_parsed = if !info.hbmColor.is_invalid() {
+            unsafe { hbitmap_to_rgba(info.hbmColor) }
+        } else {
+            None
+        };
+        if !info.hbmColor.is_invalid() {
+            let _ = unsafe { DeleteObject(info.hbmColor.into()) };
+        }
+        if !info.hbmMask.is_invalid() {
+            let _ = unsafe { DeleteObject(info.hbmMask.into()) };
+        }
+        if let Some((w, h, pixels, has_alpha)) = color_parsed {
+            if has_alpha && has_visible_pixel(&pixels) {
+                return Some((w, h, pixels));
+            }
+            target_w = w;
+            target_h = h;
+        }
+    }
+
+    // Legacy masked icon fallback: render on black and white to recover exact alpha cleanly.
+    let black = unsafe { render_icon_on_bg(hicon, target_w, target_h, 0x00) }?;
+    let white = unsafe { render_icon_on_bg(hicon, target_w, target_h, 0xFF) }?;
+    let mut rgba = vec![0u8; black.len()];
+
+    for i in (0..black.len()).step_by(4) {
+        let bb = black[i] as i32;
+        let bg = black[i + 1] as i32;
+        let br = black[i + 2] as i32;
+        let wb = white[i] as i32;
+        let wg = white[i + 1] as i32;
+        let wr = white[i + 2] as i32;
+        let diff = ((wr - br) + (wg - bg) + (wb - bb)) / 3;
+        let a = (255 - diff).clamp(0, 255) as u8;
+        if a == 0 {
+            continue;
+        }
+        let af = a as u32;
+        rgba[i] = ((br.max(0) as u32 * 255) / af).min(255) as u8;
+        rgba[i + 1] = ((bg.max(0) as u32 * 255) / af).min(255) as u8;
+        rgba[i + 2] = ((bb.max(0) as u32 * 255) / af).min(255) as u8;
+        rgba[i + 3] = a;
+    }
+
+    Some((target_w, target_h, rgba))
 }
 
 unsafe fn hbitmap_to_rgba(hbmp: HBITMAP) -> Option<(u32, u32, Vec<u8>, bool)> {

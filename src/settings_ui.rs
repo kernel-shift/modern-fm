@@ -306,6 +306,7 @@ impl FileManager {
         let view_mode = self.view_mode;
         let details_thumbs = self.details_thumbs;
         let thumb_size = self.thumb_size;
+        let font_size = self.font_size;
         let show_hidden = self.show_hidden;
         let checkbox_mode = self.checkbox_mode;
         let row_stripes = self.row_stripes;
@@ -816,7 +817,7 @@ impl FileManager {
                 .min_h(px(0.0))
                 .flex()
                 .flex_col()
-                .gap(px(7.0))
+                .gap(px(6.0))
                 .child(
                     div()
                         .text_sm()
@@ -897,6 +898,41 @@ impl FileManager {
                                     this.set_view_layout(ViewMode::Tiles, false, cx);
                                 }))
                                 .child("Tiles"),
+                        ),
+                ))
+                .child(settings_row(
+                    "Text Size",
+                    th,
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(5.0))
+                        .children(
+                            [
+                                (11u32, "Compact (11)"),
+                                (12u32, "Default (12)"),
+                                (14u32, "Medium (14)"),
+                                (16u32, "Large (16)"),
+                            ]
+                            .into_iter()
+                            .map(|(sz, label)| {
+                                let active = font_size == sz;
+                                div()
+                                    .id(("set-gen-fs", sz as usize))
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .bg(if active { th.accent_bg } else { th.input_bg })
+                                    .text_color(if active { th.accent_fg } else { th.text_muted })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.font_size = sz;
+                                        this.save_config();
+                                        cx.notify();
+                                    }))
+                                    .child(label)
+                            }),
                         ),
                 ))
                 .child(settings_row(
@@ -1230,7 +1266,7 @@ impl FileManager {
         let modal_card = div()
             .id("settings-modal-card")
             .w(px(790.0))
-            .h(px(560.0))
+            .h(px(590.0))
             .rounded(px(10.0))
             .bg(th.bg)
             .border_1()
