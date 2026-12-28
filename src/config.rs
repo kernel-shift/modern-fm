@@ -35,6 +35,7 @@ pub struct AppConfig {
     pub favorites: Vec<FavoriteItem>,
     pub show_favorites_bar: bool,
     pub show_preview_pane: bool,
+    pub auto_check_updates: bool,
 }
 
 impl Default for AppConfig {
@@ -64,6 +65,7 @@ impl Default for AppConfig {
             favorites: Vec::new(),
             show_favorites_bar: true,
             show_preview_pane: false,
+            auto_check_updates: true,
         }
     }
 }

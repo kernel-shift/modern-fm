@@ -20,6 +20,7 @@ mod tab_menu_ui;
 mod theme;
 mod this_pc_ui;
 mod thumb_win32;
+mod updater;
 mod watch_win32;
 
 use batch_rename_ui::BatchRenameState;
@@ -521,6 +522,10 @@ pub(crate) struct FileManager {
     pub(crate) custom_themes: Vec<CustomTheme>,
     pub(crate) start_in_this_pc: bool,
     pub(crate) remember_last_folders: bool,
+    pub(crate) auto_check_updates: bool,
+    pub(crate) update_status: updater::UpdateStatus,
+    pub(crate) update_dismissed: bool,
+    _update_task: Option<Task<()>>,
     clipboard: Option<FileClipboard>,
     pub(crate) address_edit: Option<AddressEditState>,
     pub(crate) prompt: Option<InlinePrompt>,
@@ -715,6 +720,10 @@ impl FileManager {
             custom_themes: cfg.custom_themes,
             start_in_this_pc: cfg.start_in_this_pc,
             remember_last_folders: cfg.remember_last_folders,
+            auto_check_updates: cfg.auto_check_updates,
+            update_status: updater::UpdateStatus::Idle,
+            update_dismissed: false,
+            _update_task: None,
             clipboard: None,
             address_edit: None,
             prompt: None,
@@ -746,7 +755,102 @@ impl FileManager {
         if fm.dual_pane {
             fm.navigate_pane_tab(1, 0, right_start, false, cx);
         }
+        if fm.auto_check_updates {
+            fm.check_for_updates(true, cx);
+        }
         fm
+    }
+
+    pub(crate) fn check_for_updates(&mut self, silent: bool, cx: &mut Context<Self>) {
+        self.update_status = updater::UpdateStatus::Checking;
+        self.update_dismissed = false;
+        cx.notify();
+
+        let (tx, rx) = flume::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send(updater::check_latest_release());
+        });
+
+        self._update_task = Some(cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv_async().await {
+                let _ = this.update(cx, |fm, cx| {
+                    fm.update_status = match res {
+                        Ok(Some(info)) => updater::UpdateStatus::Available(info),
+                        Ok(None) => updater::UpdateStatus::UpToDate,
+                        Err(err) => {
+                            if silent {
+                                updater::UpdateStatus::Idle
+                            } else {
+                                updater::UpdateStatus::Error(err)
+                            }
+                        }
+                    };
+                    cx.notify();
+                });
+            }
+        }));
+    }
+
+    pub(crate) fn start_update_download(
+        &mut self,
+        asset: updater::ReleaseAssetInfo,
+        version: String,
+        cx: &mut Context<Self>,
+    ) {
+        let is_msi = asset.name.to_ascii_lowercase().ends_with(".msi");
+        self.update_dismissed = false;
+        self.update_status = updater::UpdateStatus::Downloading {
+            version: version.clone(),
+            downloaded: 0,
+            total: asset.size,
+        };
+        cx.notify();
+
+        let (tx, rx) = flume::unbounded::<Result<(u64, u64), String>>();
+        let (done_tx, done_rx) = flume::bounded::<Result<std::path::PathBuf, String>>(1);
+        let ver_bg = version.clone();
+
+        std::thread::spawn(move || {
+            let tx_p = tx.clone();
+            let res = updater::download_update_asset(&asset, |dl, tot| {
+                let _ = tx_p.send(Ok((dl, tot)));
+            });
+            let _ = done_tx.send(res);
+        });
+
+        self._update_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                if let Ok(path_res) = done_rx.try_recv() {
+                    let _ = this.update(cx, |fm, cx| {
+                        fm.update_status = match path_res {
+                            Ok(installer_path) => updater::UpdateStatus::ReadyToInstall {
+                                version: ver_bg.clone(),
+                                installer_path,
+                                is_msi,
+                            },
+                            Err(err) => updater::UpdateStatus::Error(err),
+                        };
+                        cx.notify();
+                    });
+                    break;
+                }
+
+                while let Ok(Ok((dl, tot))) = rx.try_recv() {
+                    let _ = this.update(cx, |fm, cx| {
+                        fm.update_status = updater::UpdateStatus::Downloading {
+                            version: ver_bg.clone(),
+                            downloaded: dl,
+                            total: tot,
+                        };
+                        cx.notify();
+                    });
+                }
+
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+            }
+        }));
     }
 
     fn build_config(&self) -> AppConfig {
@@ -800,6 +904,7 @@ impl FileManager {
             favorites: self.favorites.clone(),
             show_favorites_bar: self.show_favorites_bar,
             show_preview_pane: self.show_preview_pane,
+            auto_check_updates: self.auto_check_updates,
         }
     }
 
@@ -855,6 +960,7 @@ impl FileManager {
                 self.favorites = cfg.favorites;
                 self.show_favorites_bar = cfg.show_favorites_bar;
                 self.show_preview_pane = cfg.show_preview_pane;
+                self.auto_check_updates = cfg.auto_check_updates;
                 self.reset_pending_thumbs();
                 self.status_notice = Some("Restored settings from Desktop backup".to_string());
                 if let Some(m) = &mut self.settings_modal {
@@ -906,6 +1012,7 @@ impl FileManager {
         self.clear_hover_tip();
         self.show_favorites_bar = def.show_favorites_bar;
         self.show_preview_pane = def.show_preview_pane;
+        self.auto_check_updates = def.auto_check_updates;
         self.preview_target_path = None;
         self.preview_data = None;
         self.preview_loading = false;
@@ -8467,6 +8574,163 @@ impl Render for FileManager {
         if show_hover_tip {
             if let Some(tip) = hover_tip {
                 root = root.child(self.render_hover_tip(&tip, th, window));
+            }
+        }
+
+        if !self.update_dismissed && settings_modal.is_none() {
+            let popup = match self.update_status.clone() {
+                updater::UpdateStatus::Available(rel) => {
+                    let asset_opt = rel.asset.clone();
+                    let ver = rel.version.clone();
+                    let box_el = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(th.text)
+                                .child(format!("Modern FM v{} available", rel.version)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(th.text_muted)
+                                .child(if rel.notes.is_empty() {
+                                    "New release published on GitHub.".to_string()
+                                } else {
+                                    rel.notes
+                                }),
+                        );
+                    let mut btns = div().flex().flex_row().gap(px(8.0));
+                    if let Some(asset) = asset_opt {
+                        btns = btns.child(
+                            div()
+                                .id("upd-pop-install")
+                                .px(px(12.0))
+                                .py(px(5.0))
+                                .rounded(px(5.0))
+                                .cursor_pointer()
+                                .bg(th.accent_bg)
+                                .text_color(th.accent_fg)
+                                .text_xs()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.start_update_download(asset.clone(), ver.clone(), cx);
+                                }))
+                                .child("Download & Install"),
+                        );
+                    }
+                    btns = btns.child(
+                        div()
+                            .id("upd-pop-later")
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .bg(th.input_bg)
+                            .border_1()
+                            .border_color(th.border)
+                            .text_xs()
+                            .text_color(th.text_muted)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.update_dismissed = true;
+                                cx.notify();
+                            }))
+                            .child("Later"),
+                    );
+                    Some(box_el.child(btns))
+                }
+                updater::UpdateStatus::Downloading {
+                    version,
+                    downloaded,
+                    total,
+                } => {
+                    let pct = if total > 0 {
+                        ((downloaded as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+                    } else {
+                        0.0
+                    };
+                    Some(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(div().text_xs().text_color(th.text).child(format!(
+                                "Downloading v{version}… {pct:.0}%"
+                            )))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(6.0))
+                                    .rounded(px(3.0))
+                                    .bg(th.bar_track)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .w(px(314.0 * (pct as f32 / 100.0)))
+                                            .h_full()
+                                            .bg(th.accent_bg),
+                                    ),
+                            ),
+                    )
+                }
+                updater::UpdateStatus::ReadyToInstall {
+                    version,
+                    installer_path,
+                    is_msi,
+                } => Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(th.file_badge_fg)
+                                .child(format!("v{version} ready to install.")),
+                        )
+                        .child(
+                            div()
+                                .id("upd-pop-restart")
+                                .px(px(12.0))
+                                .py(px(5.0))
+                                .rounded(px(5.0))
+                                .cursor_pointer()
+                                .bg(th.accent_bg)
+                                .text_color(th.accent_fg)
+                                .text_xs()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Err(err) = crate::updater::launch_installer_and_exit(
+                                        &installer_path,
+                                        is_msi,
+                                    ) {
+                                        this.update_status = updater::UpdateStatus::Error(err);
+                                        cx.notify();
+                                    }
+                                }))
+                                .child("Restart & Install"),
+                        ),
+                ),
+                _ => None,
+            };
+
+            if let Some(card) = popup {
+                root = root.child(
+                    div()
+                        .id("update-popup")
+                        .absolute()
+                        .right(px(16.0))
+                        .bottom(px(38.0))
+                        .w(px(340.0))
+                        .p(px(12.0))
+                        .rounded(px(8.0))
+                        .bg(th.toolbar_bg)
+                        .border_1()
+                        .border_color(th.accent_bg)
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(card),
+                );
             }
         }
 
