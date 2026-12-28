@@ -1,4 +1,5 @@
-<img width="1917" height="1078" alt="image" src="https://github.com/user-attachments/assets/11326028-b615-4a28-a106-7b3c1e1bda54" /># Modern FM
+![Uploading Modern FM.png…]()
+# Modern FM
 
 A fast, native Windows file manager built with **Rust** and **GPUI**.
 
